@@ -222,6 +222,9 @@ pub struct TorrentMetaV1Info<BufType> {
 #[derive(Clone, Copy)]
 pub struct FileIteratorName<'a, BufType> {
     encoding: &'static Encoding,
+    /// MDM: 0, or the number a file gets in its name (`name (1).ext`) when the torrent names
+    /// another file by the same path, so both are kept, as Xunlei does.
+    dup: u32,
     data: FileIteratorNameData<'a, BufType>,
 }
 
@@ -280,13 +283,22 @@ where
     /// whose names a disk can't hold as they are is downloaded under names it can, not refused.
     pub fn iter_components(&self) -> impl Iterator<Item = Cow<'a, str>> + use<'a, BufType> {
         let encoding = self.encoding;
-        self.iter_components_bytes().map(move |part| {
-            let decoded = match std::str::from_utf8(part) {
-                Ok(s) => Cow::Borrowed(s),
-                Err(_) => encoding.decode(part).0,
-            };
-            sanitize_component(decoded)
-        })
+        let dup = self.dup;
+        let last = self.iter_components_bytes().count().saturating_sub(1);
+        self.iter_components_bytes()
+            .enumerate()
+            .map(move |(i, part)| {
+                let decoded = match std::str::from_utf8(part) {
+                    Ok(s) => Cow::Borrowed(s),
+                    Err(_) => encoding.decode(part).0,
+                };
+                let name = sanitize_component(decoded);
+                if dup > 0 && i == last {
+                    Cow::Owned(with_dup_number(&name, dup))
+                } else {
+                    name
+                }
+            })
     }
 
     /// Iterate path components as bytes.
@@ -299,6 +311,14 @@ where
             FileIteratorNameData::Tree(t) => Either::Right(t.iter().map(|bb| bb.as_ref())),
         };
         Either::Right(it)
+    }
+}
+
+/// `name` with `(n)` before its extension: `a.bin` → `a (1).bin`, `a` → `a (1)`.
+fn with_dup_number(name: &str, n: u32) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({n})"),
     }
 }
 
@@ -460,6 +480,8 @@ pub struct ValidatedTorrentMetaV1Info<BufType> {
     encoding: &'static Encoding,
     lengths: Lengths,
     info: TorrentMetaV1Info<BufType>,
+    /// MDM: per file (padding included), 0 or the number that keeps a repeated path apart.
+    dups: Vec<u32>,
 }
 
 impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
@@ -491,7 +513,15 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
     /// Guaranteed to produce at least one file.
     pub fn iter_file_details(&self) -> impl Iterator<Item = FileDetails<'_, BufType>> {
         // .unwrap is ok here() as we checked errors at creation time.
-        self.info.iter_file_details_raw(self.encoding).unwrap()
+        let dups = &self.dups;
+        self.info
+            .iter_file_details_raw(self.encoding)
+            .unwrap()
+            .enumerate()
+            .map(move |(i, mut d)| {
+                d.filename.dup = dups.get(i).copied().unwrap_or(0);
+                d
+            })
     }
 
     pub fn iter_file_lengths(&self) -> impl Iterator<Item = u64> + '_ {
@@ -519,10 +549,11 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
     pub fn validate(self) -> crate::Result<ValidatedTorrentMetaV1Info<BufType>> {
         let lengths = Lengths::from_torrent(&self)?;
         let encoding = self.detect_encoding();
-        let validated = ValidatedTorrentMetaV1Info {
+        let mut validated = ValidatedTorrentMetaV1Info {
             encoding,
             lengths,
             info: self,
+            dups: Vec::new(),
         };
 
         // Ensure:
@@ -560,22 +591,27 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         // v1+v2 torrents with repeated pad lengths validate; duplicate
         // non-padding filenames still error (they would genuinely share one
         // on-disk file).
-        let mut unique_filenames = HashSet::<PathBuf>::new();
-        let mut unique_checkable = 0usize;
-        for fd in validated.iter_file_details() {
+        // MDM: a path the torrent names twice is not refused: the later file is numbered
+        // (`name (1).ext`, a number no other file has), so every file keeps its own.
+        let mut used = HashSet::<PathBuf>::new();
+        let mut dups = Vec::new();
+        for fd in validated.info.iter_file_details_raw(encoding)? {
             if fd.attrs().padding {
+                dups.push(0);
                 continue;
             }
-            unique_checkable += 1;
-            let pb = fd.filename.to_pathbuf();
-            if pb.as_os_str().is_empty() {
+            let mut name = fd.filename;
+            if name.to_pathbuf().as_os_str().is_empty() {
                 return Err(Error::BadTorrentFileNoName);
             }
-            unique_filenames.insert(pb);
+            let mut k = 0u32;
+            while !used.insert(name.to_pathbuf()) {
+                k += 1;
+                name.dup = k;
+            }
+            dups.push(k);
         }
-        // MDM: a torrent that names one path twice is taken as it is (its files share that
-        // path), not refused.
-        let _ = (unique_filenames.len(), unique_checkable);
+        validated.dups = dups;
 
         Ok(validated)
     }
@@ -628,6 +664,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             (Some(length), None) => Ok(Either::Left(once(FileDetails {
                 filename: FileIteratorName {
                     encoding,
+                    dup: 0,
                     data: FileIteratorNameData::Single(self.raw_name()),
                 },
                 len: length,
@@ -644,6 +681,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 Ok(Either::Right(files.iter().map(move |f| FileDetails {
                     filename: FileIteratorName {
                         encoding,
+                        dup: 0,
                         data: FileIteratorNameData::Tree(f.raw_path()),
                     },
                     len: f.length,
@@ -939,14 +977,16 @@ mod tests {
         ));
     }
 
-    /// Two names that become one once made plain (`a/b` and `a_b`) are still two files in one
-    /// place: refused, as two equal names are.
+    /// Two names that become one once made plain (`a/b` and `a_b`) are two files in one place:
+    /// both are kept, the second numbered.
     #[test]
-    fn names_that_become_equal_are_refused_as_duplicates() {
-        assert!(matches!(
-            info(&[(&[b"a/b"], 1), (&[b"a_b"], 1)]).validate(),
-            Err(Error::BadTorrentDuplicateFilenames)
-        ));
+    fn names_that_become_equal_are_numbered() {
+        let v = info(&[(&[b"a/b"], 1), (&[b"a_b"], 1)]).validate().unwrap();
+        let names: Vec<_> = v.iter_file_details().map(|d| d.filename.to_vec()).collect();
+        assert_eq!(
+            names,
+            vec![vec!["a_b".to_owned()], vec!["a_b (1)".to_owned()]]
+        );
     }
 
     fn with_url_list(url_list: &[u8]) -> Vec<u8> {
@@ -1070,10 +1110,11 @@ mod tests {
     fn test_validate_duplicate_real_filenames() {
         let bytes = harness_multi_named("dup", &[("same.bin", 10), ("same.bin", 10)]);
         let torrent = from_bytes::<TorrentMetaV1Borrowed>(&bytes).unwrap();
-        let err = torrent.info.data.validate().unwrap_err();
-        assert!(
-            matches!(err, Error::BadTorrentDuplicateFilenames),
-            "duplicate real filenames must still be rejected, got {err:?}"
+        let v = torrent.info.data.validate().unwrap();
+        let names: Vec<_> = v.iter_file_details().map(|d| d.filename.to_vec()).collect();
+        assert_eq!(
+            names,
+            vec![vec!["same.bin".to_owned()], vec!["same (1).bin".to_owned()]]
         );
     }
 
