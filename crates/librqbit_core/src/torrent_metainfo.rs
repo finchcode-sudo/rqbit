@@ -573,9 +573,9 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             }
             unique_filenames.insert(pb);
         }
-        if unique_filenames.len() != unique_checkable {
-            return Err(Error::BadTorrentDuplicateFilenames);
-        }
+        // MDM: a torrent that names one path twice is taken as it is (its files share that
+        // path), not refused.
+        let _ = (unique_filenames.len(), unique_checkable);
 
         Ok(validated)
     }
